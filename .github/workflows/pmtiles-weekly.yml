@@ -1,0 +1,39 @@
+# Weekly NL PMTiles rebuild: Protomaps daily planet build -> NL extract
+# (z13, ~381 MB) -> GitHub Release asset "pmtiles-latest".
+# Whole-file download by the app; never tile-scrape a public instance.
+name: pmtiles-weekly
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install go-pmtiles
+        run: |
+          curl -sfL -o pmtiles.tar.gz https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz
+          tar xzf pmtiles.tar.gz pmtiles
+      - name: Extract Netherlands (latest daily build, fallback yesterday)
+        run: |
+          for d in $(date -u +%Y%m%d) $(date -u -d yesterday +%Y%m%d) $(date -u -d '2 days ago' +%Y%m%d); do
+            if ./pmtiles extract "https://build.protomaps.com/$d.pmtiles" netherlands.pmtiles \
+                 --bbox=3.2,50.7,7.3,53.6 --maxzoom=13; then
+              echo "build=$d" >> "$GITHUB_ENV"; break
+            fi
+          done
+          test -s netherlands.pmtiles
+          sha256sum netherlands.pmtiles > netherlands.pmtiles.sha256
+          ls -lh netherlands.pmtiles
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view pmtiles-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create pmtiles-latest --repo "$GITHUB_REPOSITORY" \
+              --title "Netherlands PMTiles (weekly)" \
+              --notes "Protomaps basemap extract, © OpenStreetMap contributors (ODbL). Rebuilt weekly."
+          gh release upload pmtiles-latest netherlands.pmtiles netherlands.pmtiles.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber
