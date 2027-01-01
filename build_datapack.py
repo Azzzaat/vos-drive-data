@@ -291,28 +291,115 @@ def encode_point_section(records):
 NL_AREA = 'area["ISO3166-1"="NL"][admin_level=2]->.nl;'
 
 
+
+def _bearing(a, b):
+    la1, lo1 = math.radians(a[0]), math.radians(a[1])
+    la2, lo2 = math.radians(b[0]), math.radians(b[1])
+    y = math.sin(lo2 - lo1) * math.cos(la2)
+    x = (math.cos(la1) * math.sin(la2)
+         - math.sin(la1) * math.cos(la2) * math.cos(lo2 - lo1))
+    return (math.degrees(math.atan2(y, x)) + 360) % 360
+
+
+def _hav_m(a, b):
+    la1, lo1 = math.radians(a[0]), math.radians(a[1])
+    la2, lo2 = math.radians(b[0]), math.radians(b[1])
+    h = (math.sin((la2 - la1) / 2) ** 2
+         + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2)
+    return 2 * 6371000 * math.asin(math.sqrt(h))
+
+
+def _dir_compatible(d1, d2):
+    if d1 < 0 or d2 < 0:
+        return True
+    diff = abs((d1 - d2 + 180) % 360 - 180)
+    return diff <= 45
+
+
+def cluster_cameras(cameras, radius_m=30):
+    """Merge gantry/lane duplicate nodes into one physical site.
+
+    OSM maps many trajectcontrole gantries as one speed_camera node
+    per lane (915 nodes -> ~600 sites at 30 m). Opposite-direction
+    cameras at one junction stay separate (direction-incompatible).
+    """
+    buckets = {}
+    out = []
+    for c in cameras:
+        key = (int(c["lat"] / 0.0005), int(c["lon"] / 0.0005))
+        merged = None
+        for dk in (-1, 0, 1):
+            for dl in (-1, 0, 1):
+                for o in buckets.get((key[0] + dk, key[1] + dl), []):
+                    if (_hav_m((c["lat"], c["lon"]), (o["lat"], o["lon"]))
+                            <= radius_m
+                            and _dir_compatible(c["direction"],
+                                                o["direction"])):
+                        merged = o
+                        break
+                if merged:
+                    break
+            if merged:
+                break
+        if merged is None:
+            c = dict(c, merged=1)
+            out.append(c)
+            buckets.setdefault(key, []).append(c)
+        else:
+            n = merged["merged"]
+            merged["lat"] = (merged["lat"] * n + c["lat"]) / (n + 1)
+            merged["lon"] = (merged["lon"] * n + c["lon"]) / (n + 1)
+            merged["merged"] = n + 1
+            if merged["limit"] < 0:
+                merged["limit"] = c["limit"]
+            if merged["direction"] < 0:
+                merged["direction"] = c["direction"]
+            merged["kind"] = (2 if {merged["kind"], c["kind"]} == {0, 1}
+                              else max(merged["kind"], c["kind"])
+                              if merged["kind"] != 2 else 2)
+    return out
+
+
 def fetch_cameras_zones(fx):
-    q = ("[out:json][timeout:120];" + NL_AREA + "("
+    """All enforcement relations, not only maxspeed.
+
+    Audit 2027-01-01: NL has 545 type=enforcement relations;
+    the old query took only enforcement=maxspeed (247), missing
+    average_speed trajectcontrole (80, zero overlap with maxspeed
+    zones) and traffic_signals red-light cameras (166 relations).
+    Camera nodes: 915 speed_camera, only 41% with maxspeed tag and
+    38% with direction; relation device members + relation
+    maxspeed/from-to bearing fill part of that gap.
+    kind: 0 speed, 1 red-light, 2 both, 3 section (average-speed)
+    device. confidence: 2 tagged, 1 relation-derived, 0 node-only.
+    """
+    q = ("[out:json][timeout:180];" + NL_AREA + "("
          + 'node["highway"="speed_camera"](area.nl);'
-         'relation["type"="enforcement"]["enforcement"="maxspeed"](area.nl);'
+         'relation["type"="enforcement"](area.nl);'
          ");out body;>;out body;")
-    data = fx.overpass("osm_cameras_zones", q)
+    data = fx.overpass("osm_cameras_zones_v2", q)
     cameras, zones = {}, []
-    node_pos, relations = {}, []
+    node_pos, node_tags, relations = {}, {}, []
     for e in data.get("elements", []):
         if e["type"] == "node" and "lat" in e:
             node_pos[e["id"]] = (e["lat"], e["lon"])
-            tags = e.get("tags") or {}
-            if tags.get("highway") == "speed_camera":
+            node_tags[e["id"]] = e.get("tags") or {}
+            if node_tags[e["id"]].get("highway") == "speed_camera":
                 cameras[e["id"]] = {
                     "osmId": e["id"], "lat": e["lat"], "lon": e["lon"],
-                    "limit": parse_maxspeed(tags.get("maxspeed")),
-                    "direction": parse_direction(tags)}
+                    "limit": parse_maxspeed(node_tags[e["id"]].get("maxspeed")),
+                    "direction": parse_direction(node_tags[e["id"]]),
+                    "kind": 0, "confidence": 2}
         elif e["type"] == "relation":
             relations.append(e)
     dropped = 0
+    zone_keys = []
     for rel in relations:
+        tags = rel.get("tags") or {}
+        enf = (tags.get("enforcement") or "").replace(" ", "")
+        kinds = set(enf.split(";")) if enf else set()
         frm = to = None
+        devices = []
         for m in rel.get("members", []):
             if m.get("type") != "node":
                 continue
@@ -323,16 +410,159 @@ def fetch_cameras_zones(fx):
                 frm = pos
             elif m.get("role") == "to":
                 to = pos
-        if frm and to:
-            tags = rel.get("tags") or {}
-            zones.append({"osmId": rel["id"], "from": frm, "to": to,
-                          "limit": parse_maxspeed(tags.get("maxspeed"))})
-        else:
-            dropped += 1  # app drops these too (no from/to pair)
+            elif m.get("role") == "device":
+                devices.append(m["ref"])
+        rel_limit = parse_maxspeed(tags.get("maxspeed"))
+        rel_bearing = _bearing(frm, to) if frm and to else -1
+        # Only average_speed relations are trajectcontrole sections
+        # (median 2.1 km). maxspeed relations are intersection
+        # enforcement (median 34 m) -- treating them as average-speed
+        # zones was wrong; their device cameras are kept as cameras.
+        is_zone = "average_speed" in kinds
+        if is_zone:
+            if frm and to:
+                # Same-direction duplicates only: opposite carriageways
+                # are separate sections with swapped endpoints.
+                dup = any(_hav_m(frm, z["from"]) < 150
+                          and _hav_m(to, z["to"]) < 150
+                          for z in zones)
+                if not dup:
+                    zones.append({"osmId": rel["id"], "from": frm, "to": to,
+                                  "limit": rel_limit})
+                elif rel_limit > 0:
+                    for z in zones:
+                        if z["limit"] < 0 and _hav_m(frm, z["from"]) < 150:
+                            z["limit"] = rel_limit
+            else:
+                dropped += 1
+        # Device nodes are physical cameras even when the node itself
+        # lacks highway=speed_camera (81 such nodes in the audit).
+        if kinds & {"maxspeed", "traffic_signals", "average_speed",
+                    "red_light_camera"}:
+            kind = (2 if "traffic_signals" in kinds
+                    and "maxspeed" in kinds
+                    else 1 if kinds & {"traffic_signals", "red_light_camera"}
+                    else 3 if kinds == {"average_speed"} else 0)
+            for ref in devices:
+                pos = node_pos.get(ref)
+                if pos is None:
+                    continue
+                cam = cameras.get(ref)
+                if cam is None:
+                    cam = {"osmId": ref, "lat": pos[0], "lon": pos[1],
+                           "limit": -1, "direction": -1,
+                           "kind": kind, "confidence": 1}
+                    cameras[ref] = cam
+                else:
+                    if cam["kind"] != kind:
+                        cam["kind"] = (2 if {cam["kind"], kind} <= {0, 1, 2}
+                                       and 1 in (cam["kind"], kind)
+                                       else cam["kind"])
+                if cam["limit"] < 0 and rel_limit > 0:
+                    cam["limit"] = rel_limit
+                    cam["confidence"] = min(cam["confidence"], 1)
+                # Direction from the enforcement section bearing when
+                # the device sits near the section start.
+                if (cam["direction"] < 0 and rel_bearing >= 0 and frm
+                        and _hav_m((cam["lat"], cam["lon"]), frm) < 500):
+                    cam["direction"] = rel_bearing
+                    cam["confidence"] = min(cam["confidence"], 1)
+    raw_count = len(cameras)
+    clustered = cluster_cameras(list(cameras.values()))
     meta = {"osmTimestamp": data.get("osm3s", {}).get("timestamp_osm_base"),
             "zonesDroppedNoFromTo": dropped,
-            "relationsTotal": len(relations)}
-    return list(cameras.values()), zones, meta
+            "relationsTotal": len(relations),
+            "cameraNodesRaw": raw_count,
+            "cameraSitesClustered": len(clustered),
+            "camerasLimitKnown": sum(1 for c in clustered
+                                     if c["limit"] > 0),
+            "camerasDirectionKnown": sum(1 for c in clustered
+                                         if c["direction"] >= 0),
+            "cameraKinds": {str(k): sum(1 for c in clustered
+                                        if c["kind"] == k)
+                            for k in range(4)}}
+    return clustered, zones, meta
+
+
+def infer_camera_limits(cameras, segs, radius_m=60):
+    """Fill unknown camera limits from the nearest maxspeed segment.
+
+    Only 41% of OSM camera nodes carry maxspeed; the road under the
+    camera almost always does. Inferred limits are confidence=0 so
+    the app can label them as road-limit-derived, never as tagged.
+    """
+    grid = {}
+    for i in range(len(segs)):
+        if segs.limit[i] <= 0:
+            continue
+        for la_e5, lo_e5 in segs.points(i):
+            key = (la_e5 // 100, lo_e5 // 100)  # ~111 m cells
+            grid.setdefault(key, []).append(
+                (la_e5 / 1e5, lo_e5 / 1e5, int(segs.limit[i]),
+                 int(segs.rank[i])))
+    filled = 0
+    for c in cameras:
+        if c["limit"] > 0:
+            continue
+        best = None
+        ck = (int(c["lat"] * 1e5) // 100, int(c["lon"] * 1e5) // 100)
+        for dk in (-1, 0, 1):
+            for dl in (-1, 0, 1):
+                for la, lo, lim, rank in grid.get(
+                        (ck[0] + dk, ck[1] + dl), []):
+                    d = _hav_m((c["lat"], c["lon"]), (la, lo))
+                    if d <= radius_m and (best is None or d < best[0]):
+                        best = (d, lim)
+        if best:
+            c["limit"] = best[1]
+            c["confidence"] = 0
+            filled += 1
+    return filled
+
+
+
+POI_SHOP = ("supermarket|convenience|bakery|doityourself|"
+            "department_store|mall|car_repair|tyres|electronics|"
+            "clothes|shoes|books|chemist|optician|bicycle|car")
+POI_AMENITY = ("restaurant|cafe|fast_food|pharmacy|hospital|"
+               "clinic|dentist|veterinary|bank|post_office|library|"
+               "place_of_worship|school|kindergarten|university|"
+               "police|fire_station|townhall|marketplace|cinema|"
+               "theatre|nightclub|bar|pub|ice_cream")
+
+
+def fetch_pois(fx):
+    """Named driving-relevant POIs for local search (AH problem:
+    geocoders rank globally and Photon hangs; local POI search is
+    instant, offline, nearest-first)."""
+    q = ("[out:json][timeout:240];" + NL_AREA + "("
+         f'node["shop"~"^({POI_SHOP})$"]["name"](area.nl);'
+         f'way["shop"~"^({POI_SHOP})$"]["name"](area.nl);'
+         f'node["amenity"~"^({POI_AMENITY})$"]["name"](area.nl);'
+         f'way["amenity"~"^({POI_AMENITY})$"]["name"](area.nl);'
+         'node["tourism"="hotel"]["name"](area.nl);'
+         'way["tourism"="hotel"]["name"](area.nl);'
+         ");out center;")
+    data = fx.overpass("osm_pois", q)
+    pois, seen = [], set()
+    for e in data.get("elements", []):
+        tags = e.get("tags") or {}
+        name = (tags.get("name") or "").strip()
+        if not name:
+            continue
+        lat = e.get("lat") or (e.get("center") or {}).get("lat")
+        lon = e.get("lon") or (e.get("center") or {}).get("lon")
+        if lat is None or lon is None:
+            continue
+        key = (name.lower(), round(lat, 4), round(lon, 4))
+        if key in seen:
+            continue
+        seen.add(key)
+        typ = tags.get("shop") or tags.get("amenity") or tags.get("tourism") or ""
+        city = (tags.get("addr:city") or "").strip()
+        pois.append({"osmId": e["id"], "lat": lat, "lon": lon,
+                     "name": name, "type": typ, "city": city})
+    return pois
 
 
 def fetch_stations(fx):
@@ -769,6 +999,19 @@ def section_cameras(cameras):
         [(c["lat"], c["lon"], make_writer(c)) for c in cameras])
 
 
+def section_cameras2(cameras):
+    """cameras + kind/confidence flags; legacy section kept for old apps."""
+    def make_writer(c):
+        def w(buf):
+            buf.uvar(c["limit"] + 1)
+            buf.uvar(0 if c["direction"] < 0 else round(c["direction"]) + 1)
+            buf.uvar(c["osmId"])
+            buf.uvar((c.get("kind", 0) & 3) | ((c.get("confidence", 2) & 3) << 2))
+        return w
+    return encode_point_section(
+        [(c["lat"], c["lon"], make_writer(c)) for c in cameras])
+
+
 def section_zones(zones):
     buf = Buf()
     buf.uvar(len(zones))
@@ -796,6 +1039,26 @@ def section_stations(stations):
         return w
     body = encode_point_section(
         [(s["lat"], s["lon"], make_writer(s)) for s in stations])
+    return bytes(head.b) + body
+
+
+
+def section_pois(pois):
+    pool, index = string_pool(
+        [p["name"] for p in pois] + [p["type"] for p in pois]
+        + [p["city"] for p in pois])
+    head = Buf()
+    encode_pool(head, pool)
+
+    def make_writer(p):
+        def w(buf):
+            buf.uvar(index[p["name"]])
+            buf.uvar(index[p["type"]])
+            buf.uvar(index[p["city"]])
+            buf.uvar(p["osmId"])
+        return w
+    body = encode_point_section(
+        [(p["lat"], p["lon"], make_writer(p)) for p in pois])
     return bytes(head.b) + body
 
 
@@ -844,6 +1107,8 @@ def main():
                     help="minimum road rank for segments (0=all, 2=tertiary+)")
     ap.add_argument("--simplify-m", type=float, default=4.0,
                     help="Douglas-Peucker epsilon for segment geometry")
+    ap.add_argument("--mini-out", default="",
+                    help="also write bundled cameras+zones mini pack here")
     ap.add_argument("--variants", action="store_true",
                     help="also measure segment size variants")
     args = ap.parse_args()
@@ -862,6 +1127,9 @@ def main():
     log("fetching speed segments (chunked) ...")
     segs, seg_counters = fetch_segments(fx)
     log(f"  {seg_counters}")
+    log("fetching POIs ...")
+    pois = fetch_pois(fx)
+    log(f"  pois={len(pois)}")
     log("fetching RDW parking ...")
     parking, park_counters = build_parking(fx, today)
     log(f"  {park_counters}")
@@ -897,23 +1165,31 @@ def main():
             log(f"  variant {label}: segs={kept} raw={len(raw)} "
                 f"gz={len(gz(raw))}")
 
+    filled = infer_camera_limits(cameras, segs)
+    cam_meta["camerasLimitInferredFromRoad"] = filled
+    cam_meta["camerasLimitKnownAfter"] = sum(
+        1 for c in cameras if c["limit"] > 0)
+    log(f"  camera limits inferred from road: {filled}")
     chosen = get_simplified(args.simplify_m)
     seg_raw, seg_kept, seg_kept_pts = encode_segments(chosen, args.min_rank)
     sections = {
         "cameras": section_cameras(cameras),
+        "cameras2": section_cameras2(cameras),
         "zones": section_zones(zones),
         "stations": section_stations(stations),
         "segments": seg_raw,
         "parking": section_parking(parking),
+        "pois": section_pois(pois),
     }
     counts = {"cameras": len(cameras), "zones": len(zones),
               "stations": len(stations),
               "fuelStations": sum(1 for s in stations if not s["charging"]),
               "chargingStations": sum(1 for s in stations if s["charging"]),
               "segments": seg_kept, "segmentPoints": seg_kept_pts,
-              "parkingAreas": len(parking)}
+              "parkingAreas": len(parking),
+              "pois": len(pois)}
     header = {
-        "format": "VOSDPK01", "version": 1, "country": "NL",
+        "format": "VOSDPK01", "version": 2, "country": "NL",
         "builtAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "osmTimestamp": cam_meta.get("osmTimestamp"),
         "grid": {"lat0": LAT0, "lon0": LON0, "cellLat": CELL_LAT,
@@ -945,6 +1221,25 @@ def main():
     pack_path = os.path.join(out_dir, pack_name)
     with open(pack_path, "wb") as f:
         f.write(pack)
+    if args.mini_out:
+        mini_sections = {"cameras": sections["cameras"],
+                         "cameras2": sections["cameras2"],
+                         "zones": sections["zones"]}
+        mini_header = dict(header)
+        mini_header["sections"] = []
+        mini_blobs = []
+        for name, raw in mini_sections.items():
+            blob = gz(raw)
+            mini_blobs.append(blob)
+            mini_header["sections"].append({
+                "name": name, "rawBytes": len(raw),
+                "gzipBytes": len(blob),
+                "sha256Raw": hashlib.sha256(raw).hexdigest()})
+        mh = json.dumps(mini_header, ensure_ascii=False).encode()
+        with open(args.mini_out, "wb") as f:
+            f.write(b"VOSDPK01" + len(mh).to_bytes(4, "little") + mh
+                    + b"".join(mini_blobs))
+        log(f"mini pack: {args.mini_out}")
     manifest = dict(header)
     manifest.update({
         "file": pack_name, "packBytes": len(pack),
